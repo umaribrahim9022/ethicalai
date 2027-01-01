@@ -1,5 +1,6 @@
 {
   "hosting": {
+    "site": "ethical-ai",
     "public": "frontend/dist",
     "ignore": [
       "firebase.json",
@@ -25,3 +26,4 @@
     ]
   }
 }
+
