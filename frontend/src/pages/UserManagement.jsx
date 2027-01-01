@@ -171,6 +171,11 @@ export default function UserManagement() {
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2">
                   <p className="text-sm font-medium text-ink truncate">{user.name}</p>
+                  {user.verified === false && (
+                    <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-amber-50 text-copper">
+                      Unverified
+                    </span>
+                  )}
                   {isDisabled && (
                     <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-orange-50 text-terra">
                       Disabled

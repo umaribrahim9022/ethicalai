@@ -3,6 +3,7 @@ import { Toaster } from "react-hot-toast"
 
 import Login           from "./pages/Login.jsx"
 import Register        from "./pages/Register.jsx"
+import VerifyEmail     from "./pages/VerifyEmail.jsx"
 import Chat            from "./pages/Chat.jsx"
 import History         from "./pages/History.jsx"
 import Dashboard       from "./pages/Dashboard.jsx"
@@ -38,8 +39,9 @@ export default function App() {
       <Routes>
         {/* Public routes */}
         <Route path="/"          element={<Navigate to="/login" replace />} />
-        <Route path="/login"     element={<Login />} />
-        <Route path="/register"  element={<Register />} />
+        <Route path="/login"        element={<Login />} />
+        <Route path="/register"     element={<Register />} />
+        <Route path="/verify-email" element={<VerifyEmail />} />
 
         {/* Student routes */}
         <Route element={<ProtectedRoute allowedRoles={[ROLES.STUDENT]} />}>

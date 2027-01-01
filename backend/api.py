@@ -20,28 +20,43 @@ It imports run_tutor, which loads DistilBERT + Qwen + notes ONCE at startup (cha
 Teacher features: quizzes (-> quiz-aware intent + "never leak the answer" behaviour) and extra teacher notes
 (-> merged into the Tier-1 BM25 search together with kb_notes from the Excel file).
 """
-import os, re, io, hmac, threading, datetime as dt
+import os, re, io, hmac, json, hashlib, secrets, smtplib, threading, datetime as dt
+import urllib.request, urllib.error
+from email.message import EmailMessage
+from html import escape as html_escape
 from typing import Optional, List
 import bcrypt, jwt
 from bson import ObjectId
 from bson.errors import InvalidId
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Depends, UploadFile, File
+from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
-from pymongo import MongoClient, DESCENDING
+from pymongo import MongoClient, DESCENDING, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from rank_bm25 import BM25Okapi
 
 load_dotenv()
-MONGO_URI    = os.getenv("MONGO_URI") or os.getenv("MONGODB_URI")   # either name works
-DB_NAME      = os.getenv("MONGO_DB", "ethicalai")
-JWT_SECRET   = os.getenv("JWT_SECRET", "change-me")
-JWT_HOURS    = int(os.getenv("JWT_HOURS", "12"))
-ORIGINS      = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
-EDUCATOR_CODE = os.getenv("EDUCATOR_CODE", "")     # if set, educators must type it when registering
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+MONGO_URI          = os.getenv("MONGO_URI") or os.getenv("MONGODB_URI")   # either name works
+DB_NAME            = os.getenv("MONGO_DB", "ethicalai")
+JWT_SECRET         = os.getenv("JWT_SECRET", "change-me")
+JWT_HOURS          = int(os.getenv("JWT_HOURS", "12"))
+ORIGINS            = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
+EDUCATOR_CODE      = os.getenv("EDUCATOR_CODE", "")     # if set, educators must type it when registering
+ADMIN_PASSWORD     = os.getenv("ADMIN_PASSWORD", "")
+SMTP_HOST          = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
+SMTP_PORT          = int(os.getenv("SMTP_PORT", "587"))
+SMTP_EMAIL         = os.getenv("SMTP_EMAIL", "").strip()
+SMTP_APP_PASSWORD  = os.getenv("SMTP_APP_PASSWORD", "").replace(" ", "").strip()
+BREVO_API_KEY      = os.getenv("BREVO_API_KEY", "").strip()
+BREVO_SENDER_EMAIL = (os.getenv("BREVO_SENDER_EMAIL") or os.getenv("EMAIL_FROM") or SMTP_EMAIL).strip()
+BREVO_SENDER_NAME  = os.getenv("BREVO_SENDER_NAME", "Ethical AI").strip() or "Ethical AI"
+RESEND_API_KEY     = os.getenv("RESEND_API_KEY", "").strip()
+RESEND_FROM_EMAIL  = (os.getenv("RESEND_FROM_EMAIL") or os.getenv("EMAIL_FROM") or "Ethical AI <onboarding@resend.dev>").strip()
+FRONTEND_URL       = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
+VERIFY_TOKEN_HOURS = 24
 
 if not MONGO_URI:
     raise SystemExit("MONGO_URI is empty or missing in ethicalai/.env. Put the full Atlas connection string there "
@@ -51,6 +66,11 @@ db.users.create_index("email", unique=True)
 db.sessions.create_index([("user_id", 1), ("updated_at", -1)])
 db.logs.create_index([("created_at", -1)])
 db.logs.create_index([("user_id", 1), ("created_at", -1)])
+db.email_verifications.create_index("token_hash", unique=True)
+db.email_verifications.create_index("user_id")
+db.email_verifications.create_index("expires_at")
+db.rate_limits.create_index("key", unique=True)
+db.rate_limits.create_index("expires_at", expireAfterSeconds=0)
 
 # ---- load the ML pipeline once (this is the slow part) ----
 ML_AVAILABLE = True
@@ -274,6 +294,8 @@ def current_user(cred: HTTPAuthorizationCredentials = Depends(bearer)):
     u = db.users.find_one({"_id": oid(uid)})
     if not u or not u.get("active", True):
         raise HTTPException(401, "User not found or disabled")
+    if not u.get("verified", True):
+        raise HTTPException(403, "Please verify your email address before accessing this page.")
     return u
 
 def require_roles(*roles):
@@ -284,17 +306,176 @@ def require_roles(*roles):
     return dep
 
 def public(u):
-    return {"id": str(u["_id"]), "name": u["name"], "email": u["email"], "role": u["role"]}
+    return {
+        "id": str(u["_id"]),
+        "name": u["name"],
+        "email": u["email"],
+        "role": u["role"],
+        "verified": u.get("verified", True),
+    }
 
 def hash_pw(pw):
     return bcrypt.hashpw(pw.encode(), bcrypt.gensalt())
+
+def client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        return xff.split(",")[0].strip() or "unknown"
+    return (request.client.host if request.client else None) or "unknown"
+
+def enforce_rate_limit(bucket_prefix: str, identifier: str, limit: int, window_seconds: int, message: str):
+    slot = int(time.time() // window_seconds)
+    key = f"{bucket_prefix}:{identifier}:{slot}"
+    expires_at = dt.datetime.utcnow() + dt.timedelta(seconds=window_seconds + 60)
+    try:
+        doc = db.rate_limits.find_one_and_update(
+            {"key": key},
+            {"$inc": {"count": 1}, "$setOnInsert": {"expires_at": expires_at}},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+    except DuplicateKeyError:
+        doc = db.rate_limits.find_one_and_update(
+            {"key": key},
+            {"$inc": {"count": 1}},
+            return_document=ReturnDocument.AFTER,
+        )
+    if doc and doc.get("count", 0) > limit:
+        raise HTTPException(429, message)
+
+def hash_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+def create_verification_token(user_id, email: str) -> str:
+    # Keep already-used token records so re-clicking them reports ALREADY_USED.
+    db.email_verifications.delete_many({"user_id": user_id, "used_at": None})
+    raw_token = secrets.token_urlsafe(32)
+    now = dt.datetime.utcnow()
+    db.email_verifications.insert_one({
+        "user_id": user_id,
+        "email": email,
+        "token_hash": hash_token(raw_token),
+        "created_at": now,
+        "expires_at": now + dt.timedelta(hours=VERIFY_TOKEN_HOURS),
+        "used_at": None,
+    })
+    return raw_token
+
+def _post_json(url: str, payload: dict, headers: dict):
+    data = json.dumps(payload).encode("utf-8")
+    req_headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "EthicalAI/1.0",
+        **headers,
+    }
+    req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if not (200 <= resp.status < 300):
+                body = resp.read().decode("utf-8", errors="ignore")[:300]
+                raise RuntimeError(f"Email provider returned HTTP {resp.status}: {body}")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="ignore")[:300]
+        raise RuntimeError(f"Email provider HTTP {exc.code}: {body}") from exc
+
+def send_verification_email(to_email: str, name: str, raw_token: str):
+    verify_url = f"{FRONTEND_URL}/verify-email?token={raw_token}"
+    safe_name = html_escape(name or "there")
+    subject = "Verify your Ethical AI account"
+    text_body = (
+        f"Hi {name or 'there'},\n\n"
+        f"Thanks for signing up for Ethical AI! Please verify your email address by opening the link below:\n\n"
+        f"{verify_url}\n\n"
+        f"This link expires in {VERIFY_TOKEN_HOURS} hours and can only be used once.\n"
+        f"If you did not create an account, you can safely ignore this email.\n"
+    )
+    html_body = f"""<!DOCTYPE html>
+<html>
+  <body style="margin:0;padding:24px;background-color:#F5F0E8;font-family:Inter,Arial,sans-serif;color:#2C3A35;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:520px;margin:0 auto;background:#FFFFFF;border:1px solid #E5DDD0;border-radius:16px;padding:32px;">
+      <tr>
+        <td>
+          <h1 style="margin:0 0 8px;font-family:Georgia,serif;font-size:24px;color:#1A4A42;">Ethical AI</h1>
+          <h2 style="margin:0 0 16px;font-family:Georgia,serif;font-size:20px;color:#2C3A35;">Verify your email address</h2>
+          <p style="margin:0 0 16px;font-size:14px;line-height:1.6;">Hi {safe_name},</p>
+          <p style="margin:0 0 24px;font-size:14px;line-height:1.6;">Thanks for signing up! Click the button below to verify your email address and activate your account.</p>
+          <p style="margin:0 0 24px;">
+            <a href="{verify_url}" style="display:inline-block;background-color:#1A4A42;color:#E1F5EE;text-decoration:none;padding:12px 24px;border-radius:8px;font-size:14px;font-weight:600;">
+              Verify email
+            </a>
+          </p>
+          <p style="margin:0 0 12px;font-size:12px;color:#6B7773;line-height:1.5;">
+            Or copy and paste this link into your browser:<br />
+            <a href="{verify_url}" style="color:#2E7D6B;word-break:break-all;">{verify_url}</a>
+          </p>
+          <p style="margin:16px 0 0;font-size:12px;color:#6B7773;line-height:1.5;">
+            This link expires in {VERIFY_TOKEN_HOURS} hours and can only be used once. If you didn&rsquo;t create an account, you can ignore this email.
+          </p>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>"""
+
+    # Priority 1: Brevo HTTP API (no Google 2FA / App Password needed)
+    if BREVO_API_KEY:
+        if not BREVO_SENDER_EMAIL:
+            raise RuntimeError("BREVO_SENDER_EMAIL is missing.")
+        _post_json(
+            "https://api.brevo.com/v3/smtp/email",
+            {
+                "sender": {"name": BREVO_SENDER_NAME, "email": BREVO_SENDER_EMAIL},
+                "to": [{"email": to_email, "name": name or to_email}],
+                "subject": subject,
+                "textContent": text_body,
+                "htmlContent": html_body,
+            },
+            {"api-key": BREVO_API_KEY},
+        )
+        return
+
+    # Priority 2: Resend HTTP API
+    if RESEND_API_KEY:
+        _post_json(
+            "https://api.resend.com/emails",
+            {
+                "from": RESEND_FROM_EMAIL,
+                "to": [to_email],
+                "subject": subject,
+                "text": text_body,
+                "html": html_body,
+            },
+            {"Authorization": f"Bearer {RESEND_API_KEY}"},
+        )
+        return
+
+    # Priority 3: SMTP fallback
+    if SMTP_EMAIL and SMTP_APP_PASSWORD:
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = f"{BREVO_SENDER_NAME} <{SMTP_EMAIL}>"
+        msg["To"] = to_email
+        msg.set_content(text_body)
+        msg.add_alternative(html_body, subtype="html")
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(SMTP_EMAIL, SMTP_APP_PASSWORD)
+            server.send_message(msg)
+        return
+
+    raise RuntimeError(
+        "Email service is not configured. Set BREVO_API_KEY or RESEND_API_KEY in your environment variables."
+    )
 
 @app.on_event("startup")
 def startup():
     em, pw = os.getenv("ADMIN_EMAIL"), os.getenv("ADMIN_PASSWORD")
     if em and pw and not db.users.find_one({"email": em.lower()}):
         db.users.insert_one({"name": "Admin", "email": em.lower(), "role": "admin", "active": True,
-                             "password": hash_pw(pw), "created_at": dt.datetime.utcnow()})
+                             "verified": True, "password": hash_pw(pw), "created_at": dt.datetime.utcnow()})
     rebuild_notes()
 
 # ---------------- auth routes ----------------
@@ -310,23 +491,147 @@ class LoginIn(BaseModel):
     password: str
     role: Optional[str] = None
 
+class VerifyEmailIn(BaseModel):
+    token: str
+
+class ResendVerificationIn(BaseModel):
+    email: str
+
 @app.post("/auth/register")
-def register(b: RegisterIn):
+def register(b: RegisterIn, request: Request):
+    name = b.name.strip()
+    email = b.email.lower().strip()
     if b.role not in ("student", "educator"):     # admins are created via ADMIN_EMAIL / by another admin
         raise HTTPException(400, "Role must be student or educator")
     if b.role == "educator" and EDUCATOR_CODE and (b.educator_code or "") != EDUCATOR_CODE:
         raise HTTPException(403, "Wrong educator access code")
     if len(b.password) < 8:
         raise HTTPException(400, "Password must be at least 8 characters")
-    if not b.name.strip() or "@" not in b.email:
+    if not name or "@" not in email:
         raise HTTPException(400, "Enter a valid name and email")
-    doc = {"name": b.name.strip(), "email": b.email.lower().strip(), "role": b.role, "active": True,
+    enforce_rate_limit("signup_ip", client_ip(request), 5, 900,
+                       "Too many signup attempts. Please try again in 15 minutes.")
+    enforce_rate_limit("signup_email", email, 3, 900,
+                       "Too many signup attempts for this email. Please wait a few minutes.")
+    doc = {"name": name, "email": email, "role": b.role, "active": True, "verified": False,
            "password": hash_pw(b.password), "created_at": dt.datetime.utcnow()}
     try:
         doc["_id"] = db.users.insert_one(doc).inserted_id
     except DuplicateKeyError:
-        raise HTTPException(409, "Email already registered")
-    return {"user": public(doc), "token": make_token(doc)}
+        raise HTTPException(409, "This email is already registered. Please sign in or resend the verification email.")
+    raw_token = create_verification_token(doc["_id"], email)
+    try:
+        send_verification_email(email, name, raw_token)
+    except Exception as exc:
+        print(f"[email] failed to send verification email: {type(exc).__name__}: {exc}")
+        return {
+            "ok": True,
+            "requires_verification": True,
+            "email": email,
+            "email_sent": False,
+            "detail": "Your account was created, but we couldn't send the verification email right now. Please click 'Resend email' to try again.",
+        }
+    return {
+        "ok": True,
+        "requires_verification": True,
+        "email": email,
+        "email_sent": True,
+        "message": "Account created! Please check your email for a verification link.",
+    }
+
+@app.post("/auth/verify-email")
+def verify_email(b: VerifyEmailIn):
+    token = (b.token or "").strip()
+    if not token:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "Verification link is invalid or missing a token.", "code": "INVALID_LINK"},
+        )
+    rec = db.email_verifications.find_one({"token_hash": hash_token(token)})
+    if not rec:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "This verification link is invalid. Please request a new verification email.", "code": "INVALID_LINK"},
+        )
+    now = dt.datetime.utcnow()
+    if rec.get("used_at") is not None:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "This verification link has already been used. You can sign in to your account.", "code": "ALREADY_USED"},
+        )
+    u = db.users.find_one({"_id": rec["user_id"]})
+    if not u:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "This verification link is invalid. Please request a new verification email.", "code": "INVALID_LINK"},
+        )
+    if u.get("verified", True):
+        db.email_verifications.update_one({"_id": rec["_id"]}, {"$set": {"used_at": now}})
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "This account is already verified. You can sign in now.", "code": "ALREADY_USED"},
+        )
+    if rec["expires_at"] < now:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": "This verification link has expired. Please request a new verification email.",
+                "code": "EXPIRED_LINK",
+                "email": rec.get("email", u["email"]),
+            },
+        )
+    consumed = db.email_verifications.find_one_and_update(
+        {"_id": rec["_id"], "used_at": None},
+        {"$set": {"used_at": now}},
+    )
+    if not consumed:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "This verification link has already been used. You can sign in to your account.", "code": "ALREADY_USED"},
+        )
+    db.users.update_one({"_id": u["_id"]}, {"$set": {"verified": True, "verified_at": now}})
+    db.email_verifications.delete_many({"user_id": u["_id"], "used_at": None})
+    u = db.users.find_one({"_id": u["_id"]})
+    if not u.get("active", True):
+        return {
+            "ok": True,
+            "verified": True,
+            "message": "Email verified, but your account is currently disabled.",
+        }
+    return {
+        "ok": True,
+        "verified": True,
+        "message": "Email verified successfully!",
+        "user": public(u),
+        "token": make_token(u),
+    }
+
+@app.post("/auth/resend-verification")
+def resend_verification(b: ResendVerificationIn, request: Request):
+    email = b.email.lower().strip()
+    if "@" not in email:
+        raise HTTPException(400, "Enter a valid email address")
+    enforce_rate_limit("resend_cd", email, 1, 60,
+                       "Please wait 60 seconds before requesting another verification email.")
+    enforce_rate_limit("resend_hr", email, 5, 3600,
+                       "Too many resend requests for this email. Please try again in an hour.")
+    enforce_rate_limit("resend_ip", client_ip(request), 10, 3600,
+                       "Too many resend requests from this network. Please try again later.")
+    u = db.users.find_one({"email": email})
+    if not u:
+        return {"ok": True, "message": "If an unverified account exists for this email, a new verification link has been sent."}
+    if u.get("verified", True):
+        return {"ok": True, "already_verified": True, "message": "This email is already verified. You can sign in now."}
+    raw_token = create_verification_token(u["_id"], email)
+    try:
+        send_verification_email(email, u["name"], raw_token)
+    except Exception as exc:
+        print(f"[email] failed to resend verification email: {type(exc).__name__}: {exc}")
+        return JSONResponse(
+            status_code=502,
+            content={"detail": "Failed to send verification email. Please try again later.", "code": "EMAIL_SEND_FAILED"},
+        )
+    return {"ok": True, "message": "Verification email sent! Please check your inbox and spam folder."}
 
 @app.post("/auth/login")
 def login(b: LoginIn):
@@ -340,6 +645,15 @@ def login(b: LoginIn):
         raise HTTPException(403, "Account disabled")
     if b.role and b.role != u["role"]:
         raise HTTPException(403, f"This account is not a {b.role} account")
+    if not u.get("verified", True):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": "Please verify your email address before signing in.",
+                "code": "EMAIL_NOT_VERIFIED",
+                "email": u["email"],
+            },
+        )
     return {"user": public(u), "token": make_token(u)}
 
 # ---------------- chat ----------------
@@ -686,7 +1000,7 @@ def admin_create_user(b: AdminCreate, u=Depends(require_roles("admin"))):
         raise HTTPException(400, "Invalid name, email, role, or password (min 8 characters)")
     try:
         db.users.insert_one({"name": b.name.strip(), "email": b.email.lower().strip(), "role": b.role, "active": True,
-                             "password": hash_pw(pw), "created_at": dt.datetime.utcnow()})
+                             "verified": True, "password": hash_pw(pw), "created_at": dt.datetime.utcnow()})
     except DuplicateKeyError:
         raise HTTPException(409, "Email already registered")
     return {"ok": True}

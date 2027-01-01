@@ -1,6 +1,6 @@
-import { useState } from "react"
-import { useNavigate, Link } from "react-router-dom"
-import { Eye, EyeOff, Loader2, X } from "lucide-react"
+import { useState, useEffect } from "react"
+import { useNavigate, useLocation, Link } from "react-router-dom"
+import { Eye, EyeOff, Loader2, X, Mail, RefreshCw } from "lucide-react"
 import toast from "react-hot-toast"
 import useAuthStore from "../store/authStore"
 import { ROLES, API_ROUTES } from "../utils/constants"
@@ -9,11 +9,21 @@ import LogoAnimated from "../components/shared/LogoAnimated.jsx"
 
 export default function Login() {
   const navigate = useNavigate()
+  const location = useLocation()
   const login = useAuthStore((state) => state.login)
 
   const [form, setForm] = useState({ email: "", password: "", role: ROLES.STUDENT })
   const [showPassword, setShowPassword] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [unverifiedEmail, setUnverifiedEmail] = useState(location.state?.unverifiedEmail || "")
+  const [resending, setResending] = useState(false)
+  const [cooldown, setCooldown] = useState(0)
+
+  useEffect(() => {
+    if (cooldown <= 0) return
+    const t = setInterval(() => setCooldown((c) => (c <= 1 ? 0 : c - 1)), 1000)
+    return () => clearInterval(t)
+  }, [cooldown])
 
   // Forgot password state
   const [forgotOpen, setForgotOpen] = useState(false)
@@ -32,6 +42,7 @@ export default function Login() {
       return
     }
     setLoading(true)
+    setUnverifiedEmail("")
     try {
       const { data } = await api.post(API_ROUTES.LOGIN, form)
       login(data.user, data.token)
@@ -41,9 +52,34 @@ export default function Login() {
       else if (role === ROLES.EDUCATOR) navigate("/dashboard")
       else navigate("/users")
     } catch (err) {
-      toast.error(err.response?.data?.detail || "Could not reach the server")
+      if (err.response?.status === 403 && err.response?.data?.code === "EMAIL_NOT_VERIFIED") {
+        setUnverifiedEmail(err.response.data.email || form.email.trim())
+        toast.error(err.response.data.detail || "Please verify your email address before signing in.")
+      } else {
+        toast.error(err.response?.data?.detail || "Could not reach the server")
+      }
     } finally {
       setLoading(false)
+    }
+  }
+
+  async function handleResendVerification() {
+    const email = (unverifiedEmail || form.email).trim().toLowerCase()
+    if (!email || resending || cooldown > 0) return
+    setResending(true)
+    try {
+      const { data } = await api.post(API_ROUTES.RESEND_VERIFICATION, { email })
+      if (data.already_verified) {
+        setUnverifiedEmail("")
+        toast.success(data.message || "Your email is already verified. You can sign in now.")
+        return
+      }
+      setCooldown(60)
+      toast.success(data.message || "Verification email sent! Check your inbox.")
+    } catch (err) {
+      toast.error(err.response?.data?.detail || "Failed to send verification email. Please try again.")
+    } finally {
+      setResending(false)
     }
   }
 
@@ -111,6 +147,43 @@ export default function Login() {
               </button>
             ))}
           </div>
+
+          {unverifiedEmail && (
+            <div className="bg-amber-50 border border-copper/30 rounded-xl p-4 mb-5 text-left">
+              <div className="flex items-start gap-2.5">
+                <Mail size={16} className="text-copper mt-0.5 flex-shrink-0" />
+                <div className="flex-1 min-w-0">
+                  <p className="text-xs font-semibold text-ink mb-1">Email not verified</p>
+                  <p className="text-xs text-stone leading-relaxed mb-2.5">
+                    Please verify <strong className="text-ink break-all">{unverifiedEmail}</strong> before signing in.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleResendVerification}
+                    disabled={resending || cooldown > 0}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-forest hover:text-sage disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {resending ? (
+                      <>
+                        <Loader2 size={13} className="animate-spin" />
+                        Sending...
+                      </>
+                    ) : cooldown > 0 ? (
+                      <>
+                        <RefreshCw size={13} />
+                        Resend email ({cooldown}s)
+                      </>
+                    ) : (
+                      <>
+                        <RefreshCw size={13} />
+                        Resend verification email
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           <form onSubmit={handleSubmit} className="flex flex-col gap-5">
             <div>

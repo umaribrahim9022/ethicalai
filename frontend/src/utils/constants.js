@@ -5,9 +5,11 @@ export const ROLES = {
 }
 
 export const API_ROUTES = {
-  LOGIN:    "/auth/login",
-  REGISTER: "/auth/register",
-  CHAT:     "/chat/send",
+  LOGIN:               "/auth/login",
+  REGISTER:            "/auth/register",
+  VERIFY_EMAIL:        "/auth/verify-email",
+  RESEND_VERIFICATION: "/auth/resend-verification",
+  CHAT:                "/chat/send",
   HISTORY:  "/chat/history",
   LOGS:     "/admin/logs",
   USERS:    "/admin/users",
