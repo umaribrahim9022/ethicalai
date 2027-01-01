@@ -1,13 +1,21 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { useNavigate, Link } from "react-router-dom"
 import { Eye, EyeOff, Loader2, Mail, ArrowRight, RefreshCw, AlertTriangle } from "lucide-react"
 import toast from "react-hot-toast"
+import useAuthStore from "../store/authStore"
 import { ROLES, API_ROUTES } from "../utils/constants"
 import api from "../utils/api"
 import LogoAnimated from "../components/shared/LogoAnimated"
 
+function homeRouteFor(role) {
+  if (role === ROLES.STUDENT) return "/chat"
+  if (role === ROLES.EDUCATOR) return "/dashboard"
+  return "/users"
+}
+
 export default function Register() {
   const navigate = useNavigate()
+  const login = useAuthStore((s) => s.login)
 
   const [form, setForm] = useState({
     name:     "",
@@ -24,12 +32,66 @@ export default function Register() {
   const [emailError, setEmailError]     = useState("")
   const [resending, setResending]       = useState(false)
   const [cooldown, setCooldown]         = useState(0)
+  const [pollToken, setPollToken]       = useState("")
+  const signedInRef                     = useRef(false)
 
   useEffect(() => {
     if (cooldown <= 0) return
     const t = setInterval(() => setCooldown((c) => (c <= 1 ? 0 : c - 1)), 1000)
     return () => clearInterval(t)
   }, [cooldown])
+
+  useEffect(() => {
+    if (!submitted || !pollToken) return
+    signedInRef.current = false
+    const targetEmail = form.email.trim().toLowerCase()
+
+    function completeAutoLogin(user, token) {
+      if (signedInRef.current || !user || !token) return
+      signedInRef.current = true
+      login(user, token)
+      toast.success("Email verified! Signing you in...")
+      navigate(homeRouteFor(user.role), { replace: true })
+    }
+
+    let channel = null
+    try {
+      channel = new BroadcastChannel("ethicalai-auth-sync")
+      channel.onmessage = (event) => {
+        const msg = event?.data
+        if (
+          msg?.type === "EMAIL_VERIFIED" &&
+          msg?.user?.email?.toLowerCase() === targetEmail &&
+          msg?.token
+        ) {
+          completeAutoLogin(msg.user, msg.token)
+        }
+      }
+    } catch {
+      // BroadcastChannel unavailable; polling below still handles auto sign-in.
+    }
+
+    let inFlight = false
+    const interval = setInterval(async () => {
+      if (signedInRef.current || inFlight) return
+      inFlight = true
+      try {
+        const { data } = await api.post(API_ROUTES.VERIFICATION_STATUS, { poll_token: pollToken })
+        if (data?.verified && data?.user && data?.token) {
+          completeAutoLogin(data.user, data.token)
+        }
+      } catch {
+        // Ignore transient polling errors and try again on the next tick.
+      } finally {
+        inFlight = false
+      }
+    }, 2500)
+
+    return () => {
+      clearInterval(interval)
+      if (channel) channel.close()
+    }
+  }, [submitted, pollToken, form.email, login, navigate])
 
   function handleChange(e) {
     setForm({ ...form, [e.target.name]: e.target.value })
@@ -61,6 +123,7 @@ export default function Register() {
       const sent = data?.email_sent !== false
       setEmailSent(sent)
       setEmailError(sent ? "" : (data?.detail || "We couldn't send the verification email. Please try clicking Resend email."))
+      setPollToken(data?.poll_token || "")
       setCooldown(sent ? 60 : 0)
       setSubmitted(true)
       if (!sent) toast.error("Account created, but email failed to send")
@@ -131,11 +194,18 @@ export default function Register() {
               </div>
             )}
 
-            <div className="bg-parchment border border-stone/30 rounded-xl px-5 py-4 text-left mb-6">
+            <div className="bg-parchment border border-stone/30 rounded-xl px-5 py-4 text-left mb-4">
               <p className="text-xs text-stone leading-relaxed">
                 Open the verification link in your email to activate your account. The link expires in 24 hours and can only be used once. If you don&rsquo;t see it, check your spam or junk folder.
               </p>
             </div>
+
+            {pollToken && (
+              <div className="flex items-center justify-center gap-2 text-xs text-forest bg-foam border border-sage/20 rounded-xl px-4 py-2.5 mb-5">
+                <span className="w-2 h-2 rounded-full bg-sage animate-pulse flex-shrink-0" />
+                <span>Waiting for verification&hellip; You&rsquo;ll be signed in automatically as soon as you click the link.</span>
+              </div>
+            )}
 
             <div className="flex flex-col gap-3">
               <button
@@ -173,7 +243,7 @@ export default function Register() {
             <p className="text-xs text-stone mt-5">
               Wrong email or role?{" "}
               <button
-                onClick={() => { setSubmitted(false); setEmailError(""); setCooldown(0) }}
+                onClick={() => { setSubmitted(false); setEmailError(""); setCooldown(0); setPollToken("") }}
                 className="text-sage hover:text-forest font-medium"
               >
                 Register again

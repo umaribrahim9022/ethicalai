@@ -9,6 +9,7 @@ export const API_ROUTES = {
   REGISTER:            "/auth/register",
   VERIFY_EMAIL:        "/auth/verify-email",
   RESEND_VERIFICATION: "/auth/resend-verification",
+  VERIFICATION_STATUS: "/auth/verification-status",
   CHAT:                "/chat/send",
   HISTORY:  "/chat/history",
   LOGS:     "/admin/logs",

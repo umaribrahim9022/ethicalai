@@ -59,12 +59,17 @@ export default function VerifyEmail() {
         setMessage(data.message || "Email verified successfully!")
         if (data.user && data.token) {
           login(data.user, data.token)
+          try {
+            const ch = new BroadcastChannel("ethicalai-auth-sync")
+            ch.postMessage({ type: "EMAIL_VERIFIED", user: data.user, token: data.token })
+            ch.close()
+          } catch {
+            // BroadcastChannel unavailable; original tab will auto-login via status polling.
+          }
           const dest = homeRouteFor(data.user.role)
           setTargetRoute(dest)
           setHasSession(true)
-          redirectTimer.current = setTimeout(() => {
-            navigate(dest, { replace: true })
-          }, 1500)
+          navigate(dest, { replace: true })
         } else {
           setTargetRoute("/login")
         }

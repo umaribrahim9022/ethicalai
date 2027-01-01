@@ -71,6 +71,8 @@ db.email_verifications.create_index("user_id")
 db.email_verifications.create_index("expires_at")
 db.rate_limits.create_index("key", unique=True)
 db.rate_limits.create_index("expires_at", expireAfterSeconds=0)
+db.signup_sessions.create_index("poll_token_hash", unique=True)
+db.signup_sessions.create_index("expires_at", expireAfterSeconds=0)
 
 # ---- load the ML pipeline once (this is the slow part) ----
 ML_AVAILABLE = True
@@ -346,6 +348,18 @@ def enforce_rate_limit(bucket_prefix: str, identifier: str, limit: int, window_s
 def hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
+def create_signup_session(user_id) -> str:
+    poll_token = secrets.token_urlsafe(32)
+    now = dt.datetime.utcnow()
+    db.signup_sessions.insert_one({
+        "user_id": user_id,
+        "poll_token_hash": hash_token(poll_token),
+        "created_at": now,
+        "expires_at": now + dt.timedelta(hours=VERIFY_TOKEN_HOURS),
+        "claimed_at": None,
+    })
+    return poll_token
+
 def create_verification_token(user_id, email: str) -> str:
     # Keep already-used token records so re-clicking them reports ALREADY_USED.
     db.email_verifications.delete_many({"user_id": user_id, "used_at": None})
@@ -497,6 +511,9 @@ class VerifyEmailIn(BaseModel):
 class ResendVerificationIn(BaseModel):
     email: str
 
+class VerificationStatusIn(BaseModel):
+    poll_token: str
+
 @app.post("/auth/register")
 def register(b: RegisterIn, request: Request):
     name = b.name.strip()
@@ -520,6 +537,7 @@ def register(b: RegisterIn, request: Request):
     except DuplicateKeyError:
         raise HTTPException(409, "This email is already registered. Please sign in or resend the verification email.")
     raw_token = create_verification_token(doc["_id"], email)
+    poll_token = create_signup_session(doc["_id"])
     try:
         send_verification_email(email, name, raw_token)
     except Exception as exc:
@@ -529,6 +547,7 @@ def register(b: RegisterIn, request: Request):
             "requires_verification": True,
             "email": email,
             "email_sent": False,
+            "poll_token": poll_token,
             "detail": "Your account was created, but we couldn't send the verification email right now. Please click 'Resend email' to try again.",
         }
     return {
@@ -536,6 +555,7 @@ def register(b: RegisterIn, request: Request):
         "requires_verification": True,
         "email": email,
         "email_sent": True,
+        "poll_token": poll_token,
         "message": "Account created! Please check your email for a verification link.",
     }
 
@@ -632,6 +652,26 @@ def resend_verification(b: ResendVerificationIn, request: Request):
             content={"detail": "Failed to send verification email. Please try again later.", "code": "EMAIL_SEND_FAILED"},
         )
     return {"ok": True, "message": "Verification email sent! Please check your inbox and spam folder."}
+
+@app.post("/auth/verification-status")
+def verification_status(b: VerificationStatusIn):
+    token = (b.poll_token or "").strip()
+    if not token:
+        return {"verified": False}
+    now = dt.datetime.utcnow()
+    sess = db.signup_sessions.find_one({"poll_token_hash": hash_token(token)})
+    if not sess or sess.get("claimed_at") is not None or sess["expires_at"] < now:
+        return {"verified": False}
+    u = db.users.find_one({"_id": sess["user_id"]})
+    if not u or not u.get("verified", False) or not u.get("active", True):
+        return {"verified": False}
+    claimed = db.signup_sessions.find_one_and_update(
+        {"_id": sess["_id"], "claimed_at": None},
+        {"$set": {"claimed_at": now}},
+    )
+    if not claimed:
+        return {"verified": False}
+    return {"verified": True, "user": public(u), "token": make_token(u)}
 
 @app.post("/auth/login")
 def login(b: LoginIn):
