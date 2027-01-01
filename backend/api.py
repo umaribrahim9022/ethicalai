@@ -770,6 +770,10 @@ def put_settings(b: SettingsIn, u=Depends(require_roles("admin"))):
     db.settings.replace_one({"_id": "main"}, {"_id": "main", **b.dict()}, upsert=True)
     return {"ok": True}
 
+@app.get("/")
+def root():
+    return {"ok": True, "service": "Ethical AI API", "health": "/health", "docs": "/docs", "ml_available": ML_AVAILABLE}
+
 @app.get("/health")
 def health():
     return {"ok": True, "ml_available": ML_AVAILABLE}

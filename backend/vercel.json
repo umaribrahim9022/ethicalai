@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "app.py": {
+      "maxDuration": 60,
+      "excludeFiles": "{distilbert_model_v2/**,qwen_small_model/**,*.xlsx,*.csv,*.pkl,distilbert_train_eval_v9.py,qwen_rag_train_eval.py,rag_retrieval_eval.py,rewrite_replies_local.py,stress_quiz_coach.py,test_quiz_coach.py,test_simple_gate.py}"
+    }
+  }
+}
