@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+pymongo
+bcrypt
+PyJWT
+python-dotenv
+python-multipart
+pypdf
+python-docx
+rank-bm25
+dnspython
+

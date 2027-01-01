@@ -39,7 +39,7 @@ MONGO_URI    = os.getenv("MONGO_URI") or os.getenv("MONGODB_URI")   # either nam
 DB_NAME      = os.getenv("MONGO_DB", "ethicalai")
 JWT_SECRET   = os.getenv("JWT_SECRET", "change-me")
 JWT_HOURS    = int(os.getenv("JWT_HOURS", "12"))
-ORIGINS      = os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
+ORIGINS      = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
 EDUCATOR_CODE = os.getenv("EDUCATOR_CODE", "")     # if set, educators must type it when registering
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 
