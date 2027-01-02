@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from "react"
-import { Plus, Trash2, PanelLeft } from "lucide-react"
+import { Plus, Trash2, PanelLeft, X } from "lucide-react"
 import toast from "react-hot-toast"
 import useAuthStore from "../store/authStore"
 import MessageBubble from "../components/chats/MessageBubble"
@@ -79,23 +79,32 @@ export default function Chat() {
   }
 
   return (
-    <div className="flex h-[calc(100vh-7.5rem)] lg:h-[calc(100vh-3.5rem)] -m-4 lg:-m-6">
+    <div className="relative flex h-[calc(100vh-7.5rem)] lg:h-[calc(100vh-3.5rem)] -m-4 lg:-m-6 overflow-hidden">
 
-      {/* Mobile drawer overlay */}
+      {/* Drawer overlay */}
       {drawerOpen && (
         <div
-          className="fixed inset-0 bg-black/40 z-20 lg:hidden"
+          className="absolute inset-0 bg-black/25 z-20"
           onClick={() => setDrawerOpen(false)}
         />
       )}
 
-      {/* Sessions sidebar — drawer on mobile, static on desktop */}
+      {/* Sessions drawer — hidden by default on desktop and mobile */}
       <div className={`
-        fixed top-0 left-0 h-full z-30 w-64 bg-white border-r border-stone/40 flex flex-col transition-transform duration-300
-        lg:static lg:z-auto lg:!transform-none lg:translate-x-0
-        ${drawerOpen ? "translate-x-0" : "-translate-x-full"}
+        absolute top-0 left-0 h-full z-30 w-64 bg-white border-r border-stone/40 shadow-lg flex flex-col transition-transform duration-200
+        ${drawerOpen ? "translate-x-0" : "-translate-x-full pointer-events-none"}
       `}>
-        <div className="p-4 border-b border-stone/40">
+        <div className="px-4 py-3 border-b border-stone/40 flex items-center justify-between">
+          <span className="text-xs font-semibold uppercase tracking-wide text-stone">Conversations</span>
+          <button
+            onClick={() => setDrawerOpen(false)}
+            aria-label="Close conversations"
+            className="text-stone hover:text-ink transition-colors p-1 rounded-lg hover:bg-parchment"
+          >
+            <X size={16} />
+          </button>
+        </div>
+        <div className="p-3 border-b border-stone/40">
           <button onClick={newSession} className="btn-primary w-full flex items-center justify-center gap-2 py-2">
             <Plus size={15} />
             New chat
@@ -129,24 +138,33 @@ export default function Chat() {
       {/* Chat area */}
       <div className="flex-1 flex flex-col bg-parchment min-w-0">
 
-        {/* Mobile chat header */}
-        <div className="lg:hidden flex items-center gap-3 px-4 h-12 bg-white border-b border-stone/40 flex-shrink-0">
+        {/* Slim chat header — toggle drawer & start new chat */}
+        <div className="flex items-center justify-between gap-3 px-4 lg:px-6 h-12 bg-white/80 backdrop-blur border-b border-stone/40 flex-shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              onClick={() => setDrawerOpen((o) => !o)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-ink hover:bg-parchment border border-stone/40 transition-colors flex-shrink-0"
+            >
+              <PanelLeft size={15} />
+              <span>Chats</span>
+            </button>
+            <span className="h-4 w-px bg-stone/40 flex-shrink-0" />
+            <p className="text-sm font-medium text-ink truncate">
+              {activeSession?.title || "New conversation"}
+            </p>
+          </div>
           <button
-            onClick={() => setDrawerOpen(true)}
-            className="text-stone hover:text-ink transition-colors p-1"
+            onClick={newSession}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-forest text-foam text-xs font-medium hover:bg-sage transition-colors flex-shrink-0"
           >
-            <PanelLeft size={18} />
-          </button>
-          <p className="text-sm font-medium text-ink truncate flex-1">
-            {activeSession?.title || "New conversation"}
-          </p>
-          <button onClick={newSession} className="text-stone hover:text-forest transition-colors p-1">
-            <Plus size={18} />
+            <Plus size={14} />
+            <span>New chat</span>
           </button>
         </div>
 
         {/* Messages */}
-        <div className="flex-1 overflow-y-auto px-4 lg:px-6 py-6 flex flex-col gap-4">
+        <div className="flex-1 overflow-y-auto px-4 lg:px-6 py-6 flex flex-col">
+          <div className="max-w-3xl mx-auto w-full flex-1 flex flex-col gap-4">
           {messages.length === 0 && (
             <div className="flex-1 flex flex-col items-center justify-center text-center py-20">
               <div className="w-14 h-14 rounded-2xl bg-foam flex items-center justify-center mb-4 border border-sage/20">
@@ -194,6 +212,7 @@ export default function Chat() {
           )}
 
           <div ref={bottomRef} />
+          </div>
         </div>
 
         <ChatInput value={input} onChange={setInput} onSend={handleSend} disabled={responding} />

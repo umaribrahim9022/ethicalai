@@ -11,7 +11,7 @@ export default function ChatInput({ value, onChange, onSend, disabled }) {
 
   return (
     <div className="px-6 py-4 bg-white border-t border-stone/40">
-      <div className="flex items-end gap-3 bg-parchment border border-stone/60 rounded-2xl px-4 py-3
+      <div className="max-w-3xl mx-auto flex items-end gap-3 bg-parchment border border-stone/60 rounded-2xl px-4 py-3
                       focus-within:border-sage focus-within:ring-1 focus-within:ring-sage transition-all">
         <textarea
           value={value}
